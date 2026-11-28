@@ -174,6 +174,147 @@ def eccentricity_at_reference_frequency(
     return e0
 
 
+def get_back_evolved_f_lower(
+    mass1,
+    mass2,
+    spin1z,
+    spin2z,
+    eccentricity,
+    mean_anomaly,
+    f_lower,
+    f_ref,
+    back_evolve_num_orbits,
+    f_lower_pe=None,
+):
+    """
+    Returns the starting frequency for which the waveform contains at least
+    `back_evolve_num_orbits` *radial orbits* (NOT (2,2)-mode cycles, but orbital
+    cycles) below `f_lower_pe`.
+
+    If f_lower < f_lower_pe, it is first checked whether the waveform starting at
+    f_lower already contains enough orbits below f_lower_pe. If so, f_lower is
+    returned unchanged. Otherwise, a lower starting frequency is found by evolving
+    the binary backward in time. The returned frequency is never above f_lower.
+
+    Parameters:
+    -----------
+        mass1, mass2           -- Binary's component masses (in solar masses)
+        spin1z, spin2z         -- z-components of component dimensionless spins (lies in [0,1))
+        eccentricity           -- Eccentricity at f_ref
+        mean_anomaly           -- Mean anomaly at f_ref (in rad)
+        f_lower                -- Requested starting frequency of the waveform (in Hz)
+        f_ref                  -- Reference frequency at which `eccentricity` and
+                                  `mean_anomaly` are defined (in Hz)
+        back_evolve_num_orbits -- Number of radial orbits required below f_lower_pe
+        f_lower_pe             -- Frequency (in Hz) below which the orbits are required,
+                                  e.g. the lower cutoff of the likelihood integral in PE.
+                                  Must be >= f_lower. f_lower_pe = f_lower by default.
+
+    Returns:
+    --------
+        f_lower                -- Starting frequency of the waveform (in Hz)
+    """
+    if f_lower_pe is None:
+        f_lower_pe = f_lower
+    if f_lower > f_lower_pe:
+        raise ValueError(
+            f"f_lower ({f_lower}Hz) should not be greater than f_lower_pe ({f_lower_pe}Hz)."
+        )
+    if back_evolve_num_orbits < 0:
+        raise ValueError(
+            f"back_evolve_num_orbits should be a positive number. You provided {back_evolve_num_orbits}."
+        )
+    back_evolve_num_orbits = float(back_evolve_num_orbits)
+
+    sampling_rate_sparse = 64.0 * max(f_ref, f_lower_pe)
+    total_mass_sec = (mass1 + mass2) * lal.MTSUN_SI
+
+    if f_ref < f_lower_pe:
+        # The orbital elements are defined below f_lower_pe. Evolve them forward to
+        # f_lower_pe, so that orbits below f_lower_pe can be counted by evolving
+        # backward from there.
+        retval = ls.SimInspiralENIGMADynamics(
+            mass1,
+            mass2,
+            spin1z,
+            spin2z,
+            eccentricity,
+            f_ref,
+            mean_anomaly,
+            1e-12,
+            sampling_rate_sparse,
+            False,
+        )
+        f = (retval[1].data.data**1.5) / (total_mass_sec * np.pi)
+        e, l = retval[2].data.data, retval[3].data.data
+        if f_lower_pe > f[-1]:
+            raise ValueError(
+                f"f_lower_pe ({f_lower_pe}Hz) is beyond the end of the inspiral ({f[-1]:.3f}Hz)."
+            )
+        # If f_ref <= f_lower, this forward evolution already spans [f_lower, f_lower_pe],
+        # so we can directly check if the waveform already has enough orbits.
+        if f_ref <= f_lower < f_lower_pe:
+            num_radial_orbits = (
+                np.interp(f_lower_pe, f, l) - np.interp(f_lower, f, l)
+            ) / (2 * np.pi)
+            if num_radial_orbits >= back_evolve_num_orbits:
+                return f_lower
+        eccentricity = float(np.interp(f_lower_pe, f, e))
+        mean_anomaly = float(np.interp(f_lower_pe, f, l))
+        f_ref = f_lower_pe
+
+    # Evolve backward from f_ref (>= f_lower_pe) to successively lower trial frequencies,
+    # until `back_evolve_num_orbits` orbits fit below f_lower_pe. If f_lower < f_lower_pe,
+    # the first trial frequency is f_lower itself, i.e. the first backward evolution
+    # checks if the waveform already has enough orbits.
+    f_trial = min(f_lower, 0.95 * f_lower_pe)
+    f_floor = 0.1  # Minimum frequency (Hz) to which we can back evolve the waveform. This is to avoid an infinite loop
+    # in case the user requests a back evolution that is too large.
+    n_orbits_prev = -np.inf
+    while f_trial >= f_floor:
+        try:
+            retval = ls.SimInspiralESIGMADynamicsBackwardInTime(
+                mass1,
+                mass2,
+                spin1z,
+                spin2z,
+                eccentricity,
+                f_ref,
+                f_trial,
+                mean_anomaly,
+                1e-12,
+                sampling_rate_sparse,
+            )
+        except Exception as exc:
+            raise Exception(
+                f"""Failed to back evolve the orbital parameters from f_ref={f_ref}Hz to f_lower={f_trial}Hz.
+Requested back evolution amount was {back_evolve_num_orbits} radial orbits. Error: {exc}."""
+            )
+
+        f = (retval[1].data.data**1.5) / (total_mass_sec * np.pi)
+        l = retval[3].data.data
+        # Number of radial orbits between each f and f_lower_pe
+        # (f decreases along the backward evolution, hence the reversal for np.interp)
+        l_at_f_lower_pe = np.interp(f_lower_pe, f[::-1], l[::-1])
+        num_radial_orbits = (l_at_f_lower_pe - l) / (2 * np.pi)
+        if num_radial_orbits[-1] >= back_evolve_num_orbits:
+            f_needed = float(np.interp(back_evolve_num_orbits, num_radial_orbits, f))
+            return min(f_lower, f_needed)
+        elif num_radial_orbits[-1] < n_orbits_prev:
+            raise Exception(
+                "Back evolution causing number of orbits to decrease, instead of increasing. Aborting back evolution root find..."
+            )
+        n_orbits_prev = num_radial_orbits[-1]
+        f_trial *= 0.9
+    #  a while...else loop executes an associated else block only if
+    # the while loop terminates naturally (when its condition becomes False)
+    else:
+        raise Exception(
+            f"""Back evolution requested is too large. The waveform can only be back-evolved to
+a minimum frequency of {f_floor:.3f}Hz. Requested back evolution amount was {back_evolve_num_orbits:.2f} radial orbits."""
+        )
+
+
 def get_inspiral_esigma_modes(
     mass1,
     mass2,
@@ -190,6 +331,7 @@ def get_inspiral_esigma_modes(
     return_orbital_params=False,
     return_pycbc_timeseries=True,
     back_evolve_num_orbits=None,
+    f_lower_pe=None,
     verbose=False,
 ):
     """
@@ -215,9 +357,14 @@ def get_inspiral_esigma_modes(
                                    ['x', 'e', 'l', 'phi', 'phidot', 'r', 'rdot']
         return_pycbc_timeseries -- If True, returns data in the form of PyCBC timeseries.
                                    True by default.
-        back_evolve_num_orbits  -- If specified, f_lower is overwritten, and is instead calculated
-                                   by back evolving the waveform by this many *radial orbits*
-                                   (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+        back_evolve_num_orbits  -- If specified, f_lower is lowered (only if needed) by back evolving
+                                   the waveform, such that it contains at least this many
+                                   *radial orbits* (NOT (2,2)-mode cycles, but orbital cycles)
+                                   below f_lower_pe.
+        f_lower_pe              -- Frequency (in Hz) below which `back_evolve_num_orbits` orbits
+                                   are required, e.g. the lower cutoff of the likelihood integral
+                                   in PE. Must be >= f_lower. f_lower_pe = f_lower by default.
+                                   Used only if `back_evolve_num_orbits` is specified.
         verbose                 -- Verbosity flag
 
     Returns:
@@ -239,59 +386,20 @@ def get_inspiral_esigma_modes(
                     )
 
     if back_evolve_num_orbits is not None:
-        if back_evolve_num_orbits < 0:
-            raise Exception(
-                f"back_evolve_num_orbits should be a positive number. You provided {back_evolve_num_orbits}."
-            )
-        back_evolve_num_orbits = float(back_evolve_num_orbits)
         if f_ref is None:
-            f_ref = f_lower
-        sampling_rate_sparse = 64.0 * f_ref
-        f_lower = 0.95 * f_ref
-        f_floor = 0.1  # Minimum frequency (Hz) to which we can back evolve the waveform. This is to avoid an infinite loop
-        # in case the user requests a back evolution that is too large.
-        n_orbits_prev = -np.inf
-        while f_lower >= f_floor:
-            try:
-                retval = ls.SimInspiralESIGMADynamicsBackwardInTime(
-                    mass1,
-                    mass2,
-                    spin1z,
-                    spin2z,
-                    eccentricity,
-                    f_ref,
-                    f_lower,
-                    mean_anomaly,
-                    1e-12,
-                    sampling_rate_sparse,
-                )
-            except Exception as e:
-                raise Exception(
-                    f"""Failed to back evolve the orbital parameters from f_ref={f_ref}Hz to f_lower={f_lower}Hz. 
-Requested back evolution amount was {back_evolve_num_orbits} radial orbits. Error: {e}."""
-                )
-
-            t, x, e, l, phi, phidot, r, rdot = retval[:8]
-            f = (x.data.data**1.5) / ((mass1 + mass2) * lal.MTSUN_SI * np.pi)
-            num_radial_orbits = (mean_anomaly - l.data.data) / (
-                2 * np.pi
-            )  # number of radial orbits
-            if num_radial_orbits[-1] >= back_evolve_num_orbits:
-                f_lower = float(np.interp(back_evolve_num_orbits, num_radial_orbits, f))
-                break
-            elif num_radial_orbits[-1] < n_orbits_prev:
-                raise Exception(
-                    "Back evolution causing number of orbits to decrease, instead of increasing. Aborting back evolution root find..."
-                )
-            n_orbits_prev = num_radial_orbits[-1]
-            f_lower *= 0.9
-        #  a while...else loop executes an associated else block only if
-        # the while loop terminates naturally (when its condition becomes False)
-        else:
-            raise Exception(
-                f"""Back evolution requested is too large. The waveform can only be back-evolved to 
-a minimum frequency of {f_floor:.3f}Hz. Requested back evolution amount was {back_evolve_num_orbits:.2f} radial orbits."""
-            )
+            f_ref = f_lower  # Fix f_ref to the requested f_lower, before f_lower gets lowered
+        f_lower = get_back_evolved_f_lower(
+            mass1,
+            mass2,
+            spin1z,
+            spin2z,
+            eccentricity,
+            mean_anomaly,
+            f_lower=f_lower,
+            f_ref=f_ref,
+            back_evolve_num_orbits=back_evolve_num_orbits,
+            f_lower_pe=f_lower_pe,
+        )
 
     # Calculating the orbital variables, depending on user input.
     # Use of `f_ref` is activated
@@ -442,6 +550,7 @@ def get_inspiral_esigma_waveform(
     return_orbital_params=False,
     return_pycbc_timeseries=True,
     back_evolve_num_orbits=None,
+    f_lower_pe=None,
     verbose=False,
     **kwargs,
 ):
@@ -470,9 +579,14 @@ def get_inspiral_esigma_waveform(
                                    ['x', 'e', 'l', 'phi', 'phidot', 'r', 'rdot']
         return_pycbc_timeseries -- If True, returns data in the form of PyCBC timeseries.
                                    True by default
-        back_evolve_num_orbits  -- If specified, f_lower is overwritten, and is instead calculated
-                                   by back evolving the waveform by this many *radial orbits*
-                                   (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+        back_evolve_num_orbits  -- If specified, f_lower is lowered (only if needed) by back evolving
+                                   the waveform, such that it contains at least this many
+                                   *radial orbits* (NOT (2,2)-mode cycles, but orbital cycles)
+                                   below f_lower_pe.
+        f_lower_pe              -- Frequency (in Hz) below which `back_evolve_num_orbits` orbits
+                                   are required, e.g. the lower cutoff of the likelihood integral
+                                   in PE. Must be >= f_lower. f_lower_pe = f_lower by default.
+                                   Used only if `back_evolve_num_orbits` is specified.
         verbose                 -- Verbosity level. Available values are: 0, 1, 2
 
     Returns:
@@ -500,6 +614,7 @@ def get_inspiral_esigma_waveform(
         return_orbital_params=return_orbital_params,
         verbose=verbose,
         back_evolve_num_orbits=back_evolve_num_orbits,
+        f_lower_pe=f_lower_pe,
         return_pycbc_timeseries=False,
     )
 
@@ -760,6 +875,7 @@ def get_imr_esigma_modes(
     return_orbital_params=False,
     failsafe=True,
     back_evolve_num_orbits=None,
+    f_lower_pe=None,
     verbose=False,
 ):
     """
@@ -841,12 +957,17 @@ def get_imr_esigma_modes(
         failsafe                  -- If True, we make reasonable choices for the
                                      user, if the inputs to this method lead
                                      into exceptions.
-        back_evolve_num_orbits    -- If specified, f_lower is overwritten, and is instead calculated
-                                     by back evolving the waveform by this many *radial orbits*
-                                     (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+        back_evolve_num_orbits    -- If specified, f_lower is lowered (only if needed) by back evolving
+                                     the waveform, such that it contains at least this many
+                                     *radial orbits* (NOT (2,2)-mode cycles, but orbital cycles)
+                                     below f_lower_pe.
                                      WARNING: backward evolution currently only
                                      works with
                                      hybridize_aligning_merger_to_inspiral=True.
+        f_lower_pe                -- Frequency (in Hz) below which `back_evolve_num_orbits` orbits
+                                     are required, e.g. the lower cutoff of the likelihood integral
+                                     in PE. Must be >= f_lower. f_lower_pe = f_lower by default.
+                                     Used only if `back_evolve_num_orbits` is specified.
         verbose                   -- Verbosity level. Available values are: 0, 1, 2
 
     Returns:
@@ -950,6 +1071,7 @@ parameters available with us: {available_inspiral_orbital_params}.
         include_conjugate_modes=include_conjugate_modes,
         return_orbital_params=list(return_orbital_params),
         back_evolve_num_orbits=back_evolve_num_orbits,
+        f_lower_pe=f_lower_pe,
         return_pycbc_timeseries=False,
         verbose=verbose,
     )
@@ -1182,6 +1304,7 @@ def get_imr_esigma_waveform(
     return_orbital_params=False,
     failsafe=True,
     back_evolve_num_orbits=None,
+    f_lower_pe=None,
     verbose=False,
     **kwargs,
 ):
@@ -1255,12 +1378,17 @@ def get_imr_esigma_waveform(
         failsafe                  -- If True, we make reasonable choices for the
                                      user, if the inputs to this method lead
                                      into exceptions.
-        back_evolve_num_orbits    -- If specified, f_lower is overwritten, and is instead calculated
-                                     by back evolving the waveform by this many *radial orbits*
-                                     (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+        back_evolve_num_orbits    -- If specified, f_lower is lowered (only if needed) by back evolving
+                                     the waveform, such that it contains at least this many
+                                     *radial orbits* (NOT (2,2)-mode cycles, but orbital cycles)
+                                     below f_lower_pe.
                                      WARNING: backward evolution currently only
                                      works with
                                      hybridize_aligning_merger_to_inspiral=True.
+        f_lower_pe                -- Frequency (in Hz) below which `back_evolve_num_orbits` orbits
+                                     are required, e.g. the lower cutoff of the likelihood integral
+                                     in PE. Must be >= f_lower. f_lower_pe = f_lower by default.
+                                     Used only if `back_evolve_num_orbits` is specified.
         verbose                   -- Verbosity level. Available values are: 0, 1, 2
 
     Returns:
@@ -1298,6 +1426,7 @@ def get_imr_esigma_waveform(
         return_orbital_params=return_orbital_params,
         failsafe=failsafe,
         back_evolve_num_orbits=back_evolve_num_orbits,
+        f_lower_pe=f_lower_pe,
         verbose=verbose,
     )
     if return_hybridization_info and return_orbital_params:
