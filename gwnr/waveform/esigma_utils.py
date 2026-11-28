@@ -296,6 +296,7 @@ a minimum frequency of {f_floor:.3f}Hz. Requested back evolution amount was {bac
     # Calculating the orbital variables, depending on user input.
     # Use of `f_ref` is activated
     f_start = f_lower
+    phi_offset = 0.0
     itime = time.perf_counter()
     if f_ref is None:
         f_start = f_lower
@@ -303,22 +304,30 @@ a minimum frequency of {f_floor:.3f}Hz. Requested back evolution amount was {bac
     elif f_ref > f_lower:
         # Calculating new orbital variables
         itime = time.perf_counter()
-        retval = ls.SimInspiralESIGMADynamicsBackwardInTime(
-            mass1,
-            mass2,
-            spin1z,
-            spin2z,
-            eccentricity,
-            f_ref,
-            f_lower,
-            mean_anomaly,
-            1e-12,
-            1 / delta_t,
-        )
+        try:
+            retval = ls.SimInspiralESIGMADynamicsBackwardInTime(
+                mass1,
+                mass2,
+                spin1z,
+                spin2z,
+                eccentricity,
+                f_ref,
+                f_lower,
+                mean_anomaly,
+                1e-12,
+                1 / delta_t,
+            )
+        except RuntimeError as exc:
+            raise ValueError(
+                f"""Backward evolution from f_ref={f_ref}Hz to f_lower={f_lower}Hz failed ({exc}).
+This happens when f_lower is only marginally below f_ref (the gap is shorter than one integration step).
+Set f_lower = f_ref, lower f_lower, or increase back_evolve_num_orbits."""
+            ) from exc
         t, x, e, l, phi, phidot, r, rdot = retval[:8]
         eccentricity = e.data.data[-1]
         mean_anomaly = l.data.data[-1]
         f_start = (x.data.data[-1] ** 1.5) / ((mass1 + mass2) * lal.MTSUN_SI * np.pi)
+        phi_offset = phi.data.data[-1]  # phi(f_start), measured with phi(f_ref) = 0
     elif f_ref < f_lower:
         itime = time.perf_counter()
         f_start = f_ref
@@ -346,6 +355,7 @@ a minimum frequency of {f_floor:.3f}Hz. Requested back evolution amount was {bac
             lal.ResizeREAL8TimeSeries(retval[ii], ref_idx, new_len)
 
     t, x, e, l, phi, phidot, r, rdot = retval[:8]
+    phi.data.data += phi_offset
     t.data.data *= (
         mass1 + mass2
     ) * lal.MTSUN_SI  # Time from geometrized units to seconds
@@ -763,6 +773,11 @@ def get_imr_esigma_modes(
         f_ref                     -- Reference frequency at which to define the
                                      waveform parameters.
                                      f_ref = f_lower by default.
+                                     WARNING: backward evolution (used when
+                                     f_ref > f_lower, or when
+                                     back_evolve_num_orbits is set) currently
+                                     only works with
+                                     hybridize_aligning_merger_to_inspiral=True.
         delta_t                   -- Waveform's time grid-spacing (in s)
         spin1z, spin2z            -- z-components of component dimensionless
                                      spins (lies in [0,1))
@@ -829,6 +844,9 @@ def get_imr_esigma_modes(
         back_evolve_num_orbits    -- If specified, f_lower is overwritten, and is instead calculated
                                      by back evolving the waveform by this many *radial orbits*
                                      (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+                                     WARNING: backward evolution currently only
+                                     works with
+                                     hybridize_aligning_merger_to_inspiral=True.
         verbose                   -- Verbosity level. Available values are: 0, 1, 2
 
     Returns:
@@ -1177,6 +1195,11 @@ def get_imr_esigma_waveform(
         f_ref                     -- Reference frequency at which to define the
                                      waveform parameters.
                                      `f_ref = f_lower` by default.
+                                     WARNING: backward evolution (used when
+                                     f_ref > f_lower, or when
+                                     back_evolve_num_orbits is set) currently
+                                     only works with
+                                     hybridize_aligning_merger_to_inspiral=True.
         delta_t                   -- Waveform's time grid-spacing (in s)
         spin1z, spin2z            -- z-components of component dimensionless
                                      spins (lies in [0,1))
@@ -1235,6 +1258,9 @@ def get_imr_esigma_waveform(
         back_evolve_num_orbits    -- If specified, f_lower is overwritten, and is instead calculated
                                      by back evolving the waveform by this many *radial orbits*
                                      (NOT (2,2)-mode cycles, but orbital cycles) from f_ref.
+                                     WARNING: backward evolution currently only
+                                     works with
+                                     hybridize_aligning_merger_to_inspiral=True.
         verbose                   -- Verbosity level. Available values are: 0, 1, 2
 
     Returns:
